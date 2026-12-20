@@ -65,6 +65,8 @@ docs = [
     "mkdocs>=1.5",
     "mkdocs-material>=9.0",
     "mkdocstrings[python]>=0.24",
+    # 12.3 breaks mkdocstrings' highlighter (Highlight.__init__() missing 'md')
+    "pymdown-extensions<11",
 ]
 
 [tool.setuptools]
