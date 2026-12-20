@@ -432,7 +432,7 @@ An item's revision changes whenever any of its stored attributes changes; a tabl
 ```python
 from steer_core.Data import RevisionTracker
 
-revisions = RevisionTracker(ttl=60.0, retry_after=30.0)   # one per process
+revisions = RevisionTracker(ttl=60.0, retry_after=30.0, timeout=5.0)  # one per process
 
 revisions.table("cathode_materials")            # "3f9a…", or None when unknown
 revisions.item("cathode_materials", "NMC811")   # one item's revision
@@ -441,9 +441,10 @@ revisions.invalidate()                          # fetch again on the next lookup
 ```
 
 - It fetches lazily, on the first lookup after the snapshot is `ttl` seconds old, and runs one fetch at a time: lookups made meanwhile answer from the last snapshot.
+- **Lookups can block.** The lookup that starts a fetch waits for it: up to about `timeout` seconds (default 5) against a hung API, once per `ttl`, and once per `retry_after` while the API keeps failing. Call the lookups from a worker thread (FastAPI sync endpoints run in the threadpool), never on the event loop.
 - It never raises. After a failed fetch the last snapshot keeps answering (`None` before the first success), nothing is fetched for `retry_after` seconds, and one warning is logged per streak of failures, without URL query strings.
 - In development (`is_development(domain)`) it makes no network call: every table and item answers `"dev:<package>@<version>"` for the domain's data package (e.g. `"dev:steer_opencell_data@0.1.17"`), or `"dev"` when it is not installed.
-- The default client is an anonymous `DataManager()`; pass `client_factory=` to use another. `/revisions` is always fetched without a token.
+- The default client is an anonymous `DataManager()`; pass `client_factory=` to use another (its `revisions()` takes `timeout=`). `/revisions` is always fetched without a token, and `DataManager.revisions(timeout=5.0)` has its own timeout rather than `API_TIMEOUT`.
 
 ---
 

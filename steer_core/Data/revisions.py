@@ -4,11 +4,13 @@
 """Change markers ("revisions") of the production reference data, cached.
 
 The data API answers ``GET /revisions`` (anonymous) with a short hash per visible
-item and per table::
+item and per table:
 
-    {"opencell": {"cathode_materials": {"revision": "<16 hex>",
-                                        "items": {"NMC811": "<16 hex>"}}},
-     "openbess": {"containers": {...}}}
+```json
+{"opencell": {"cathode_materials": {"revision": "<16 hex>",
+                                    "items": {"NMC811": "<16 hex>"}}},
+ "openbess": {"containers": {"revision": "<16 hex>", "items": {}}}}
+```
 
 An item's revision changes whenever any of its stored attributes changes; a
 table's revision changes whenever any of its items does, or one is added or
@@ -86,12 +88,23 @@ class RevisionTracker:
     ``retry_after`` seconds, and one warning is logged per streak of failures.
     ``None`` means "unknown": do not treat it as a revision that never changes.
 
+    **Lookups can block.** The lookup that starts a fetch waits for it: up to
+    about ``timeout`` seconds against a hung API (``requests`` applies the
+    timeout to the connection and to each read), once per ``ttl``, and once per
+    ``retry_after`` while the API keeps failing. Call the lookups from a worker
+    thread (FastAPI sync endpoints run in the threadpool), never on the event
+    loop.
+
     Args:
         client_factory: Returns the client to fetch with; called once per fetch.
-            The client needs a ``revisions()`` method. Defaults to a new
+            The client needs a ``revisions(timeout=...)`` method (a plain
+            ``revisions()`` when ``timeout`` is ``None``). Defaults to a new
             ``DataManager()``, which reads ``API_URL``.
         ttl: Seconds a fetched snapshot stays fresh.
         retry_after: Seconds to wait after a failed fetch before trying again.
+        timeout: Seconds a fetch may wait on the API, passed to
+            ``client.revisions(timeout=...)``. ``None`` calls ``revisions()``
+            with the client's own default.
         clock: A monotonic clock in seconds (for tests).
     """
 
@@ -101,13 +114,17 @@ class RevisionTracker:
         client_factory: Optional[Callable[[], Any]] = None,
         ttl: float = 60.0,
         retry_after: float = 30.0,
+        timeout: Optional[float] = 5.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if ttl < 0 or retry_after < 0:
             raise ValueError("ttl and retry_after must not be negative")
+        if timeout is not None and not timeout > 0:
+            raise ValueError("timeout must be positive, or None")
         self._client_factory = client_factory or _anonymous_client
         self._ttl = float(ttl)
         self._retry_after = float(retry_after)
+        self._timeout = None if timeout is None else float(timeout)
         self._clock = clock
 
         self._lock = threading.Lock()  # guards the fields below
@@ -246,7 +263,11 @@ class RevisionTracker:
 
     def _fetch(self, generation: int) -> dict:
         try:
-            revisions = self._client_factory().revisions()
+            client = self._client_factory()
+            if self._timeout is None:
+                revisions = client.revisions()
+            else:
+                revisions = client.revisions(timeout=self._timeout)
             if not isinstance(revisions, dict):
                 raise TypeError(
                     f"revisions() returned {type(revisions).__name__}, not a dict"

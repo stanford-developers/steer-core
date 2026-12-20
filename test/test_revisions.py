@@ -5,10 +5,13 @@
 
 import copy
 import importlib.metadata
+import json
 import logging
 import threading
+import time
 
 import pytest
+import requests
 
 from steer_core.Data import DataManager, RevisionTracker, register_data_backend
 
@@ -46,6 +49,7 @@ class Server:
     def __init__(self, *answers):
         self.answers = list(answers) or [ANSWER]
         self.calls = 0
+        self.kwargs = []  # what each revisions() call was given
         self.gate = None  # a threading.Event to hold a fetch open
 
     def factory(self):
@@ -56,9 +60,10 @@ class _Client:
     def __init__(self, server):
         self.server = server
 
-    def revisions(self):
+    def revisions(self, **kwargs):
         server = self.server
         server.calls += 1
+        server.kwargs.append(kwargs)
         if server.gate is not None:
             server.gate.wait(5)
         answer = server.answers[min(server.calls, len(server.answers)) - 1]
@@ -447,8 +452,8 @@ class TestDefaults:
         monkeypatch.setenv("API_URL", "https://api.example.com/production")
         clients = []
 
-        def revisions(self):
-            clients.append(self)
+        def revisions(self, timeout=5.0):
+            clients.append((self, timeout))
             return copy.deepcopy(ANSWER)
 
         monkeypatch.setattr(DataManager, "revisions", revisions)
@@ -456,8 +461,9 @@ class TestDefaults:
             RevisionTracker(clock=clock).table("cathode_materials")
             == "aaaaaaaaaaaaaaaa"
         )
-        [client] = clients
+        [(client, timeout)] = clients
         assert type(client) is DataManager
+        assert timeout == 5.0
 
     def test_negative_durations_are_refused(self):
         with pytest.raises(ValueError):
@@ -465,9 +471,93 @@ class TestDefaults:
         with pytest.raises(ValueError):
             RevisionTracker(retry_after=-1)
 
+    @pytest.mark.parametrize("timeout", [0, -1])
+    def test_a_timeout_must_be_positive(self, timeout):
+        with pytest.raises(ValueError, match="timeout"):
+            RevisionTracker(timeout=timeout)
+
     def test_a_zero_ttl_fetches_every_time(self, production, clock):
         server = Server()
         tracker = _tracker(server, clock, ttl=0)
         tracker.table("cathode_materials")
         tracker.table("cathode_materials")
         assert server.calls == 2
+
+
+class TestTimeout:
+    """A fetch waits on the API for ``timeout`` seconds at most (S2)."""
+
+    def test_the_fetch_passes_its_timeout(self, production, clock):
+        server = Server()
+        _tracker(server, clock).table("cathode_materials")
+        assert server.kwargs == [{"timeout": 5.0}]
+        server = Server()
+        _tracker(server, clock, timeout=1.5).table("cathode_materials")
+        assert server.kwargs == [{"timeout": 1.5}]
+
+    def test_no_timeout_calls_a_plain_revisions(self, production, clock):
+        class Plain:
+            def revisions(self):
+                return copy.deepcopy(ANSWER)
+
+        tracker = RevisionTracker(client_factory=Plain, timeout=None, clock=clock)
+        assert tracker.table("cathode_materials") == "aaaaaaaaaaaaaaaa"
+
+    def test_a_client_without_the_parameter_fails_loudly(
+        self, production, clock, caplog
+    ):
+        class Plain:
+            def revisions(self):
+                return copy.deepcopy(ANSWER)
+
+        tracker = RevisionTracker(client_factory=Plain, clock=clock)
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert tracker.table("cathode_materials") is None
+        [record] = caplog.records
+        assert "timeout" in record.getMessage()
+
+    def test_a_hung_api_blocks_one_lookup_per_retry_after(self, production, clock):
+        # The coordinator's check, scaled down: the fetching lookup waits about
+        # ``timeout``; lookups during the back-off answer at once.
+        class Hung:
+            calls = 0
+
+            def revisions(self, timeout):
+                Hung.calls += 1
+                time.sleep(timeout)
+                raise requests.Timeout("read timed out")
+
+        tracker = RevisionTracker(
+            client_factory=Hung, timeout=0.05, retry_after=30, clock=clock
+        )
+        durations = []
+        for advance in (0, 10, 20):  # the last lookup is 30 s after the failure
+            clock.now += advance
+            start = time.perf_counter()
+            assert tracker.table("cathode_materials") is None
+            durations.append(time.perf_counter() - start)
+        assert Hung.calls == 2
+        assert 0.05 <= durations[0] < 2
+        assert durations[1] < 0.05
+        assert 0.05 <= durations[2] < 2
+
+    def test_the_default_client_sends_the_timeout_not_api_timeout(
+        self, production, clock, monkeypatch
+    ):
+        monkeypatch.setenv("API_URL", "https://api.example.com/production")
+        monkeypatch.setenv("API_TIMEOUT", "30")
+        sent = []
+
+        def request(session, method, url, **kwargs):
+            sent.append((method, url, kwargs["timeout"], kwargs["headers"]))
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps({"revisions": ANSWER}).encode()
+            return response
+
+        monkeypatch.setattr(requests.Session, "request", request)
+        tracker = RevisionTracker(clock=clock)
+        assert tracker.table("cathode_materials") == "aaaaaaaaaaaaaaaa"
+        assert sent == [
+            ("GET", "https://api.example.com/production/revisions", 5.0, {})
+        ]

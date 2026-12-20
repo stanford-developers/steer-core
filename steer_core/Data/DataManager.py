@@ -234,15 +234,26 @@ class DataManager:
         """Make an HTTP request and return parsed JSON (or *None* for 204)."""
         return self._send(method, path, self._headers(auth_required), **kwargs)
 
-    def _send(self, method: str, path: str, headers: dict, **kwargs):
-        """Send a request with exactly *headers*; errors map as in :meth:`_request`."""
+    def _send(
+        self,
+        method: str,
+        path: str,
+        headers: dict,
+        *,
+        timeout: float | None = None,
+        **kwargs,
+    ):
+        """Send a request with exactly *headers*; errors map as in :meth:`_request`.
+
+        *timeout* defaults to ``API_TIMEOUT`` (``self._timeout``).
+        """
         url = f"{self._api_url}{path}"
         t0 = time.perf_counter()
         resp = self._session.request(
             method,
             url,
             headers=headers,
-            timeout=self._timeout,
+            timeout=self._timeout if timeout is None else timeout,
             **kwargs,
         )
         elapsed = (time.perf_counter() - t0) * 1000
@@ -452,11 +463,19 @@ class DataManager:
         item["object"] = blob
         return item
 
-    def revisions(self) -> dict:
+    def revisions(self, timeout: float | None = 5.0) -> dict:
         """Fetch the change markers of the reference data (``GET /revisions``).
 
         The request is always anonymous: no ``Authorization`` header is sent,
         even when this instance (or the class) has a token.
+
+        Parameters
+        ----------
+        timeout : float or None, optional
+            Seconds to wait for the connection and for each read (as
+            ``requests`` applies it).  Defaults to 5, not ``API_TIMEOUT``: a
+            caller waits on this fetch inside one of its own requests.
+            ``None`` uses ``API_TIMEOUT``.
 
         Returns
         -------
@@ -470,8 +489,10 @@ class DataManager:
         ------
         APIError
             The answer holds no ``revisions`` mapping, or another API failure.
+        requests.Timeout
+            The API did not answer within *timeout*.
         """
-        data = self._send("GET", "/revisions", {})
+        data = self._send("GET", "/revisions", {}, timeout=timeout)
         revisions = data.get("revisions") if isinstance(data, dict) else None
         if not isinstance(revisions, dict):
             raise APIError("GET /revisions did not answer a 'revisions' mapping")

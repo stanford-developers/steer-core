@@ -478,6 +478,25 @@ class TestRevisions:
         with pytest.raises(APIError, match="HTTP 500"):
             dm.revisions()
 
+    def test_it_has_its_own_timeout(self, monkeypatch):
+        monkeypatch.setenv("API_TIMEOUT", "60")
+        dm = DataManager()
+        dm._session = MagicMock()
+        dm._session.request.return_value = _response(json_data=self._ANSWER)
+
+        def sent_timeout():
+            return dm._session.request.call_args.kwargs["timeout"]
+
+        dm.revisions()
+        assert sent_timeout() == 5.0
+        dm.revisions(timeout=1.5)
+        assert sent_timeout() == 1.5
+        dm.revisions(timeout=None)
+        assert sent_timeout() == 60
+        dm._session.request.return_value = _response(json_data={"items": []})
+        dm.get_data("cathode_materials")
+        assert sent_timeout() == 60  # every other request keeps API_TIMEOUT
+
 
 class TestRequestErrorHandling:
 
