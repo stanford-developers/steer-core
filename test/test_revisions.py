@@ -528,7 +528,7 @@ class TestTimeout:
                 raise requests.Timeout("read timed out")
 
         tracker = RevisionTracker(
-            client_factory=Hung, timeout=0.05, retry_after=30, clock=clock
+            client_factory=Hung, timeout=0.5, retry_after=30, clock=clock
         )
         durations = []
         for advance in (0, 10, 20):  # the last lookup is 30 s after the failure
@@ -537,9 +537,9 @@ class TestTimeout:
             assert tracker.table("cathode_materials") is None
             durations.append(time.perf_counter() - start)
         assert Hung.calls == 2
-        assert 0.05 <= durations[0] < 2
-        assert durations[1] < 0.05
-        assert 0.05 <= durations[2] < 2
+        assert 0.5 <= durations[0] < 5
+        assert durations[1] < 0.25  # backing off: no fetch, no wait
+        assert 0.5 <= durations[2] < 5
 
     def test_the_default_client_sends_the_timeout_not_api_timeout(
         self, production, clock, monkeypatch

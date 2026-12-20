@@ -22,10 +22,13 @@ copy it, such as ``asyncio.to_thread``; a plain new thread starts unbound.
 **Where to bind in FastAPI.** Bind inside the endpoint, or in an ``async def``
 dependency that yields inside the ``with use_client(...)`` block: a sync
 endpoint sees that binding too, because the threadpool copies the context.
-Never bind in a sync ``yield`` dependency or in a thread executor job. FastAPI
-runs a sync dependency's setup and teardown in worker threads, each with its
-own copy of the context, so the endpoint silently reads unbound and the
-teardown raises ``ValueError: <Token ...> was created in a different Context``.
+Never bind in a sync ``yield`` dependency: FastAPI runs its setup and teardown
+in worker threads, each with its own copy of the context, so the endpoint
+silently reads unbound and the teardown raises
+``ValueError: <Token ...> was created in a different Context``. A binding does
+not follow work handed to ``ThreadPoolExecutor.submit`` or
+``loop.run_in_executor``, which don't copy the context: bind inside that job,
+or use ``asyncio.to_thread`` or ``contextvars.copy_context().run``.
 
 ```python
 async def data_client(identity=Depends(current_identity)):  # the app's own
@@ -55,9 +58,10 @@ def use_client(client: Optional[Any]) -> Iterator[Optional[Any]]:
 
     Enter and exit the block in the same context. In FastAPI, bind inside the
     endpoint or in an ``async def`` dependency that yields inside this block;
-    never in a sync ``yield`` dependency or a thread executor job (the endpoint
-    reads unbound, and the exit raises ``ValueError: ... was created in a
-    different Context``). See the module docstring.
+    never in a sync ``yield`` dependency (the endpoint reads unbound, and the
+    exit raises ``ValueError: ... was created in a different Context``). Work
+    handed to ``ThreadPoolExecutor.submit`` or ``run_in_executor`` does not
+    inherit the binding: bind inside that job. See the module docstring.
 
     Args:
         client: A ``steer_core.Data.DataManager`` (or subclass, or any object with

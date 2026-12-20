@@ -88,12 +88,12 @@ class RevisionTracker:
     ``retry_after`` seconds, and one warning is logged per streak of failures.
     ``None`` means "unknown": do not treat it as a revision that never changes.
 
-    **Lookups can block.** The lookup that starts a fetch waits for it: up to
-    about ``timeout`` seconds against a hung API (``requests`` applies the
-    timeout to the connection and to each read), once per ``ttl``, and once per
-    ``retry_after`` while the API keeps failing. Call the lookups from a worker
-    thread (FastAPI sync endpoints run in the threadpool), never on the event
-    loop.
+    **Lookups can block.** The lookup that starts a fetch waits for it: about
+    ``timeout`` seconds per address tried against a hung API (``requests``
+    applies the timeout to each connection attempt and to each read), once per
+    ``ttl``, and once per ``retry_after`` while the API keeps failing. Call the
+    lookups from a worker thread (FastAPI sync endpoints run in the threadpool),
+    never on the event loop.
 
     Args:
         client_factory: Returns the client to fetch with; called once per fetch.
