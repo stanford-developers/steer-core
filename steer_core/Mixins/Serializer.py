@@ -856,7 +856,8 @@ class SerializerMixin:
                 database, lookup = source(table)
                 if lookup is None:
                     try:
-                        item = database.get_item(table, name)
+                        # The name as text, as 0.2.27's "name = '{name}'" had it.
+                        item = database.get_item(table, str(name))
                     except NotFoundError:
                         continue
                     serialized_bytes = item["object"]

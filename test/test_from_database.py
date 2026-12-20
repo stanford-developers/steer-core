@@ -402,6 +402,32 @@ class TestProduction:
         assert Widget.from_database("O'Brien NMC", client=client).name == "O'Brien NMC"
         assert client.calls == [("get_item", "widgets_a", "O'Brien NMC")]
 
+    def test_a_non_string_name_is_looked_up_as_text(self, production):
+        # 0.2.27 put the name in "name = '{name}'", so 123 meant the item "123".
+        client = FakeClient({"widgets_b": {"123": _blob("123")}})
+        assert Widget.from_database(123, client=client).name == "123"
+        assert client.calls == [
+            ("get_item", "widgets_a", "123"),
+            ("get_item", "widgets_b", "123"),
+        ]
+
+    def test_a_non_string_name_reaches_the_api_as_text(self, production):
+        from unittest.mock import MagicMock
+
+        DataManager.register_tables({"widgets_a"}, {"widgets_b"})
+        client = DataManager()
+        client._session = MagicMock()
+        client._session.request.return_value = MagicMock(
+            status_code=200,
+            json=MagicMock(
+                return_value={"name": "123", "download_url": "https://s3.example.com/x"}
+            ),
+        )
+        client._session.get.return_value = MagicMock(content=_blob("123"))
+        assert Widget.from_database(123, client=client).name == "123"
+        url = client._session.request.call_args.args[1]
+        assert url == "https://api.example.com/production/materials/widgets_a/123"
+
     def test_a_miss_keeps_the_error_text(self, production):
         client = FakeClient({"widgets_a": {"Alpha": b""}, "widgets_b": {"Beta": b""}})
         with pytest.raises(ValueError) as error:
