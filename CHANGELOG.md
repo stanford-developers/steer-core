@@ -11,6 +11,26 @@ Data layer v2: a data-backend registry per domain, a REST client whose token
 lives on the instance, and revisions (change markers for cached reference data).
 Backward compatible: every 0.2.x caller keeps working.
 
+### Security
+- **A user's token leaked into other calls.** `DataManager(jwt_token=...)`
+  wrote the token to the class attribute `DataManager._token`, and no instance
+  kept its own. Every `DataManager` in the process, in every thread, then sent
+  the most recent token: later calls meant to be anonymous ran as that user,
+  and a client created for one user sent another user's token once a second
+  client was created. The token now stays on the instance. A `DataManager()`
+  created without a token still sends a token set with `set_token()`, now
+  documented as a legacy process-wide default that is not for per-user use.
+  The STEER apps set tokens per instance and never passed `jwt_token=`.
+
+### Fixed
+- **Names with quotes.** In production, 0.2.27's `from_database("O'Brien")`
+  parsed the name out of `"name = 'O'Brien'"` and looked up the item `O`: it
+  silently returned that item when one existed, and reported a miss otherwise.
+  In development the quote broke the SQL. Both now find `O'Brien`: production
+  reads it with `get_item`, which encodes the name and never parses it;
+  development binds it as a parameter (`where` backends) or doubles its single
+  quotes (OpenCell's `condition` lookup).
+
 ### Added
 - **Data-backend registry** (`steer_core.Data.registry`, exported from
   `steer_core.Data`). `register_data_backend(domain, *, tables, sqlite_module,
@@ -28,49 +48,55 @@ Backward compatible: every 0.2.x caller keeps working.
 - `DataManager.get_item(table, name)`: one item by name, as its fields plus
   `object` (the bytes). The name is encoded, never parsed, so names with quotes
   work. Raises `NotFoundError` on a 404.
-- `DataManager.revisions()`: anonymous `GET /revisions` (no `Authorization`
-  header even when the client has a token), returning
-  `{domain: {table: {"revision": ..., "items": {name: ...}}}}`.
+- `DataManager.revisions(timeout=5.0)`: anonymous `GET /revisions` (no
+  `Authorization` header even when the client has a token), returning
+  `{domain: {table: {"revision": ..., "items": {name: ...}}}}`. It has its own
+  timeout, 5 s by default rather than `API_TIMEOUT`, because a caller waits on
+  it inside one of its own requests.
 - `use_client(client)` (a context manager) and `current_client()`: a
   per-request client seam on a `ContextVar`. `from_database` reads with the bound
-  client in production.
+  client in production. In FastAPI, bind inside the endpoint or in an `async`
+  dependency, never in a sync `yield` dependency (see its docstring).
 - `RevisionTracker(*, client_factory=None, ttl=60.0, retry_after=30.0,
-  clock=time.monotonic)` with `table()`, `item()`, `snapshot()` and
+  timeout=5.0, clock=time.monotonic)` with `table()`, `item()`, `snapshot()` and
   `invalidate()`. It fetches lazily once the snapshot is `ttl` old, runs one
   fetch at a time (other callers answer from the last snapshot), never raises,
   keeps the last snapshot and waits `retry_after` after a failure (one warning
   per failure streak, query strings removed), and in development answers
-  `"dev:<package>@<version>"` without any network call.
+  `"dev:<package>@<version>"` without any network call. The lookup that starts
+  a fetch can wait up to about `timeout` seconds, so call lookups from a worker
+  thread, never on the event loop.
 - `SerializerMixin.from_database(name, table_name=None, *, client=None)`.
 - The error classes (`DataManagerError`, `APIError`, `AuthenticationError`,
   `ForbiddenError`, `NotFoundError`, `ConflictError`) are re-exported from
   `steer_core.Data`.
 
 ### Changed
-- **`DataManager(jwt_token=...)` keeps the token on the instance.** It used to
-  write `DataManager._token`, the class attribute, so every later `DataManager`
-  in the process, in every thread, sent the last caller's token. A
-  `DataManager()` created without a token still sends a token set with
-  `set_token()`, now documented as a legacy process-wide default that is not
-  for per-user use.
 - `DataManager.register_tables(...)` (same signature) registers the `opencell`
   domain: material tables route to `/materials`, cell tables to `/cells`,
   development reads go to `steer_opencell_data.DataManager`. It no longer
   replaces whatever another domain registered, and calling it again with the
   same arguments changes nothing. The class-level table sets are still
-  assigned.
+  assigned. Table names are now validated (letters, digits, `_` and `-`), and a
+  table another domain owns is refused with `ValueError`. All OpenCell table
+  names pass.
 - `_classify_table` answers the table's route from the registry, so
   `get_data` and `get_unique_values` read another domain's table under
   `/{domain}/{table}`. An unknown table raises the same `ValueError`.
   `get_data(table, condition=...)` on such a table returns every stored field.
+- The registry is process-wide and takes precedence over a subclass's own
+  `_material_tables` / `_cell_tables`: a table registered through
+  `register_tables` (on any class) routes the same way for `DataManager` and
+  every subclass. 0.2.27 routed by the class's own sets. The class sets still
+  route a table the registry does not know. No consumer relies on per-subclass
+  routing.
 - `get_table_names()` also lists the tables of every registered domain.
 - `from_database` resolves each table's backend. In development it reads the
-  domain's own SQLite module: `where` backends bind the name as a parameter, and
-  OpenCell's `condition` lookup doubles single quotes (a name with a quote used
-  to break the SQL). It closes the local manager it opened, in the thread that
-  opened it. In production it reads with `get_item`, one GET per table. A table
-  nobody registered behaves as before, and the not-found `ValueError` text is
-  unchanged.
+  domain's own SQLite module and closes the manager it opened, in the thread
+  that opened it. In production it reads with `get_item`, one GET per table,
+  and a non-string name is looked up as its text, as in 0.2.27
+  (`from_database(123)` reads the item `"123"`). A table nobody registered
+  behaves as before, and the not-found `ValueError` text is unchanged.
 - The `AuthenticationError` for a missing token now says to create the client
   with `DataManager(jwt_token=token)` instead of calling `set_token`.
 

@@ -65,7 +65,9 @@ docs = [
     "mkdocs>=1.5",
     "mkdocs-material>=9.0",
     "mkdocstrings[python]>=0.24",
-    # 12.3 breaks mkdocstrings' highlighter (Highlight.__init__() missing 'md')
+    # pymdown-extensions 12.x (12.3 verified) breaks mkdocstrings 1.0.6's
+    # highlighter (Highlight.__init__() missing 'md'); 10.x (10.21.3) builds.
+    # 11.x is untested.
     "pymdown-extensions<11",
 ]
 

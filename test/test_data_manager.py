@@ -212,6 +212,17 @@ class TestClassifyTable:
         assert Legacy._classify_table("legacy_materials") == "materials"
         assert Legacy._classify_table("legacy_cells") == "cells"
 
+    def test_the_registry_wins_over_a_subclass_s_own_sets(self, isolated_registry):
+        # 0.2.27 routed by the class's own sets; the registry is process-wide now.
+        DataManager.register_tables({"cathode_materials"}, {"cell_references"})
+
+        class Own(DataManager):
+            _material_tables = {"cell_references"}
+            _cell_tables = {"cathode_materials"}
+
+        assert Own._classify_table("cathode_materials") == "materials"
+        assert Own._classify_table("cell_references") == "cells"
+
 
 class TestRegisterTables:
     """register_tables registers the opencell domain, additively and idempotently."""
