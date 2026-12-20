@@ -416,6 +416,16 @@ with use_client(client):
 
 `use_client` binds the client in a `ContextVar`: bindings nest, are restored on exit (also on errors), and are private to the current thread or asyncio task. In production `from_database` reads with the `client` argument, else the bound client (`current_client()`), else a new anonymous `DataManager()`. In development the client is ignored.
 
+**In FastAPI, bind inside the endpoint, or in an `async def` dependency that yields inside the `with use_client(...)` block** (a sync endpoint sees it too, because the threadpool copies the context):
+
+```python
+async def data_client(identity=Depends(current_identity)):  # the app's own
+    with use_client(DataManager(jwt_token=identity.token)):
+        yield
+```
+
+Never bind in a sync `yield` dependency or in a thread executor job. FastAPI runs a sync dependency's setup and teardown in worker threads, each with its own copy of the context, so the endpoint silently reads unbound (anonymously) and the teardown raises `ValueError: <Token ...> was created in a different Context`.
+
 `DataManager.set_token(token)` still sets a process-wide default that every instance created without a token sends. It is kept for single-user scripts; never use it for a user's token.
 
 ### Revisions
@@ -443,6 +453,7 @@ revisions.invalidate()                          # fetch again on the next lookup
 - It fetches lazily, on the first lookup after the snapshot is `ttl` seconds old, and runs one fetch at a time: lookups made meanwhile answer from the last snapshot.
 - **Lookups can block.** The lookup that starts a fetch waits for it: up to about `timeout` seconds (default 5) against a hung API, once per `ttl`, and once per `retry_after` while the API keeps failing. Call the lookups from a worker thread (FastAPI sync endpoints run in the threadpool), never on the event loop.
 - It never raises. After a failed fetch the last snapshot keeps answering (`None` before the first success), nothing is fetched for `retry_after` seconds, and one warning is logged per streak of failures, without URL query strings.
+- `invalidate()` after this process's own write has a caveat: the data API memoizes `/revisions` for about 5 seconds, so the refetch can still get the answer from before the write, and the tracker then keeps it for `ttl`. After a write, also drop the cache entries it affects directly, or call `invalidate()` again once those seconds have passed.
 - In development (`is_development(domain)`) it makes no network call: every table and item answers `"dev:<package>@<version>"` for the domain's data package (e.g. `"dev:steer_opencell_data@0.1.17"`), or `"dev"` when it is not installed.
 - The default client is an anonymous `DataManager()`; pass `client_factory=` to use another (its `revisions()` takes `timeout=`). `/revisions` is always fetched without a token, and `DataManager.revisions(timeout=5.0)` has its own timeout rather than `API_TIMEOUT`.
 

@@ -197,6 +197,12 @@ class RevisionTracker:
 
         The last snapshot keeps answering until that fetch succeeds, and a
         failure's ``retry_after`` wait still applies.
+
+        Caveat: the data API memoizes ``/revisions`` for about 5 seconds, so a
+        fetch right after this process's own write can still get the answer
+        from before the write, and the tracker then keeps it for ``ttl``. After
+        a write, also drop the cache entries it affects directly, or call
+        ``invalidate()`` again once those seconds have passed.
         """
         with self._lock:
             self._stale = True

@@ -18,6 +18,20 @@ with use_client(DataManager(jwt_token=request_token)):
 The binding lives in a :class:`contextvars.ContextVar`, so it is private to the
 current thread or asyncio task. It follows the context into worker threads that
 copy it, such as ``asyncio.to_thread``; a plain new thread starts unbound.
+
+**Where to bind in FastAPI.** Bind inside the endpoint, or in an ``async def``
+dependency that yields inside the ``with use_client(...)`` block: a sync
+endpoint sees that binding too, because the threadpool copies the context.
+Never bind in a sync ``yield`` dependency or in a thread executor job. FastAPI
+runs a sync dependency's setup and teardown in worker threads, each with its
+own copy of the context, so the endpoint silently reads unbound and the
+teardown raises ``ValueError: <Token ...> was created in a different Context``.
+
+```python
+async def data_client(identity=Depends(current_identity)):  # the app's own
+    with use_client(DataManager(jwt_token=identity.token)):
+        yield
+```
 """
 
 from __future__ import annotations
@@ -38,6 +52,12 @@ def use_client(client: Optional[Any]) -> Iterator[Optional[Any]]:
     Bindings nest: the previous client (or none) is restored on exit, also when the
     block raises. ``use_client(None)`` unbinds for the block, so production reads
     fall back to a new anonymous ``DataManager``.
+
+    Enter and exit the block in the same context. In FastAPI, bind inside the
+    endpoint or in an ``async def`` dependency that yields inside this block;
+    never in a sync ``yield`` dependency or a thread executor job (the endpoint
+    reads unbound, and the exit raises ``ValueError: ... was created in a
+    different Context``). See the module docstring.
 
     Args:
         client: A ``steer_core.Data.DataManager`` (or subclass, or any object with
