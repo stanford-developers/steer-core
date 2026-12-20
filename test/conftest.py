@@ -57,6 +57,43 @@ def sample_obj():
     return SampleObject()
 
 
+_DATA_MANAGER_CLASS_STATE = (
+    "_token",
+    "_material_tables",
+    "_cell_tables",
+    "_material_meta_cols",
+    "_cell_meta_cols",
+)
+
+
+@pytest.fixture
+def isolated_registry():
+    """Restore the data-backend registry and DataManager's class state afterwards.
+
+    Yields the registry module. A test may register, re-register or unregister
+    any domain (``opencell`` included) without leaking into other tests.
+    """
+    from steer_core.Data import registry
+    from steer_core.Data.DataManager import DataManager
+
+    saved_class = {
+        name: DataManager.__dict__[name] for name in _DATA_MANAGER_CLASS_STATE
+    }
+    with registry._LOCK:
+        saved_backends = dict(registry._BACKENDS)
+        saved_owners = dict(registry._OWNERS)
+    try:
+        yield registry
+    finally:
+        with registry._LOCK:
+            registry._BACKENDS.clear()
+            registry._BACKENDS.update(saved_backends)
+            registry._OWNERS.clear()
+            registry._OWNERS.update(saved_owners)
+        for name, value in saved_class.items():
+            setattr(DataManager, name, value)
+
+
 @pytest.fixture
 def sample_coords_2d():
     """Simple 2D coordinate array."""

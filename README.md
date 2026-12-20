@@ -30,6 +30,10 @@ Base utilities for the STEER / OpenCell platform: the mixin framework (validatio
 - [Environment Variables](#environment-variables)
 - [Development vs Production Mode](#development-vs-production-mode)
 - [DataManager REST Client](#datamanager-rest-client)
+- [Data Backends, Per-Request Clients and Revisions](#data-backends-per-request-clients-and-revisions)
+  - [Registering a data backend](#registering-a-data-backend)
+  - [Binding a per-request client](#binding-a-per-request-client)
+  - [Revisions](#revisions)
 - [STEER Ecosystem](#steer-ecosystem)
 - [Documentation](#documentation)
 - [Contributing](#contributing)
@@ -129,7 +133,7 @@ Binary serialization with MessagePack + LZ4 compression, and database loading. H
 |--------|-------------|
 | `serialize(compress=True)` | Instance → `bytes` |
 | `deserialize(data)` (classmethod) | `bytes` → instance (class path stored in payload) |
-| `from_database(name, table_name=None)` (classmethod) | Load a named object from the database backend (see [Development vs Production Mode](#development-vs-production-mode)) |
+| `from_database(name, table_name=None, *, client=None)` (classmethod) | Load a named object from its table's data backend (see [Development vs Production Mode](#development-vs-production-mode) and [Data Backends](#data-backends-per-request-clients-and-revisions)) |
 | `_to_dict()` / `_from_dict(data)` | Override hooks for custom serialization |
 
 ```python
@@ -287,51 +291,58 @@ class Electrode(...):
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `OPENCELL_ENV` | No | `development` | `development` = local SQLite, no auth. `production` = REST API + Cognito auth. |
+| a domain's `env_var` (e.g. `OPENBESS_ENV`) | No | unset | Selects the mode of that domain's tables only, when set (see [Registering a data backend](#registering-a-data-backend)). Unset or blank: `OPENCELL_ENV` decides. |
 | `API_URL` | In production | — | Base URL of the deployed REST API (e.g. `https://api.opencell.example.com/production`) |
 | `API_TIMEOUT` | No | `30` | HTTP request timeout in seconds |
 
 ## Development vs Production Mode
 
-Controlled by the `OPENCELL_ENV` environment variable. The helper `is_development()` from `steer_core.Data` is the single source of truth — use it anywhere you need to branch on mode.
+Controlled by the `OPENCELL_ENV` environment variable, and for a registered domain with its own `env_var` by that variable when it is set. The helper `is_development()` from `steer_core.Data` is the single source of truth — use it anywhere you need to branch on mode.
 
 ```python
 from steer_core.Data import is_development
 
 if is_development():
-    # local SQLite path
+    # local SQLite path (OpenCell: OPENCELL_ENV)
 else:
     # REST API path
+
+is_development("openbess")  # OPENBESS_ENV when set, else OPENCELL_ENV
 ```
 
 ### Development mode (`OPENCELL_ENV=development` or unset)
 
-- `SerializerMixin.from_database()` uses the local SQLite database via `steer_opencell_data.DataManager`
+- `SerializerMixin.from_database()` uses the local SQLite database of the table's domain: `steer_opencell_data.DataManager` for OpenCell's tables (and any table nobody registered), the registered `sqlite_module` for another domain
 - No network calls, works fully offline
-- Requires [steer-opencell-data](https://github.com/stanford-developers/steer-opencell-data) installed with `database.db`
+- Requires [steer-opencell-data](https://github.com/stanford-developers/steer-opencell-data) (or the domain's data package) installed with `database.db`
 - Use this when developing new cells locally before publishing via the CLI migration tool (`steer-opencell-data` CLI)
 
 ### Production mode (`OPENCELL_ENV=production`)
 
-- `SerializerMixin.from_database()` uses the REST API via `steer_core.Data.DataManager`
+- `SerializerMixin.from_database()` uses the REST API via `steer_core.Data.DataManager`: the `client` argument, else the client bound with `use_client()`, else a new anonymous `DataManager()`
 - Requires `API_URL` pointing to the deployed Lambda endpoint
-- JWT token passed automatically for authenticated operations (`DataManager.set_token()`)
+- The caller's JWT travels on the client instance (`DataManager(jwt_token=token)`), see [Binding a per-request client](#binding-a-per-request-client)
 - Logs API calls and S3 downloads to the `steer_core.DataManager` logger
 
 ## DataManager REST Client
 
-`steer_core.Data.DataManager` — drop-in replacement for the SQLite-based DataManager. Same interface, talks to the REST API + S3 instead.
+`steer_core.Data.DataManager` — drop-in replacement for the SQLite-based DataManager. Same interface, talks to the REST API + S3 instead. `DataManager(jwt_token=token)` sends `token` from that instance only.
 
 ### Key methods
 
 | Method | What it does |
 |--------|-------------|
+| `get_item(table, name)` | One item by name: its fields plus `object` (bytes, downloaded from the presigned URL). Any name works, quotes included. `NotFoundError` on 404 |
 | `get_data(table, condition="name='X'")` | Fetch item + download blob from S3 presigned URL |
 | `get_data(table)` (no condition) | List items — metadata only, no blob |
 | `get_unique_values(table, column)` | List unique values from API |
-| `get_table_names()` | List available tables |
+| `get_table_names()` | List available tables (OpenCell's and every registered domain's) |
+| `revisions()` | Anonymous `GET /revisions`: the change markers (see [Revisions](#revisions)) |
 | `insert_data(table, df)` | Upload blob to S3 via presigned URL |
 | `remove_data(table, condition)` | Soft-delete via API |
-| `set_token(token)` | Set JWT for authenticated requests |
+| `set_token(token)` | Legacy: a process-wide default JWT for every instance created without one. Scripts only, never per user |
+
+A table is read under `/{route}/{table}`: OpenCell's under `/materials/…` and `/cells/…`, another domain's under `/{domain}/…`.
 
 Domain-specific convenience methods (e.g. `get_cathode_materials()`, `fork_cell()`, `publish_cell()`, `check_name_available()`) live in `OpenCellDataManager` in the [steer-opencell-design](https://github.com/stanford-developers/steer-opencell-design) package, which subclasses this client.
 
@@ -354,6 +365,97 @@ API calls and S3 downloads are logged to the `steer_core.DataManager` logger:
 [steer_core.DataManager] [API] GET /materials/tape_materials/Kapton -> 200 (164 ms)
 [steer_core.DataManager] [S3] Downloaded 0.2 KB in 499 ms
 ```
+
+---
+
+## Data Backends, Per-Request Clients and Revisions
+
+### Registering a data backend
+
+A *domain* is a family of tables stored and served together: `opencell` (materials and cells), `openbess`, `core-data`. Each domain registers once per process, usually when the package that reads it is imported:
+
+```python
+from steer_core.Data import register_data_backend
+
+register_data_backend(
+    "openbess",
+    tables={"containers", "cell_defaults"},       # any iterable of names (a dict's keys work)
+    sqlite_module="steer_openbess_data.DataManager",
+    env_var="OPENBESS_ENV",                       # optional: this domain's own mode switch
+)
+```
+
+| Argument | Meaning |
+|----------|---------|
+| `tables` | The table names the domain owns. A table belongs to one domain only: registering a table another domain owns raises `ValueError`. |
+| `sqlite_module` | The module whose `DataManager` class reads the local SQLite database in development. |
+| `sqlite_lookup` | `"where"` (default) when that `get_data` takes `where={"name": ...}` (bound parameters), `"condition"` when it takes `condition="name = '...'"` (SQL text; `from_database` doubles the name's single quotes). |
+| `routes` | Optional `{table: prefix}` for tables not served under `/{domain}/{table}`. |
+| `env_var` | Optional variable (`development` / `production`) for this domain. Unset or blank: `OPENCELL_ENV` decides. |
+
+Registering is idempotent per domain: registering a domain again replaces that domain only, and registering exactly what is registered is a cheap no-op. Then `Container.from_database("Demo DC container")` reads `containers` from `steer_openbess_data`'s SQLite in development and from `GET /openbess/containers/{name}` in production, and `DataManager().get_data("containers")` lists `/openbess/containers`.
+
+OpenCell keeps its own call: `DataManager.register_tables(material_tables, cell_tables, ...)` (made by steer-opencell-design at import and in every `OpenCellDataManager()`) registers the `opencell` domain with the `/materials` and `/cells` routes, `steer_opencell_data.DataManager` and `condition` lookups. A table nobody registered is treated as OpenCell's, as before.
+
+`backend_for_table(table)`, `backend_for_domain(domain)` and `registered_domains()` read the registry; `unregister_data_backend(domain)` is for tests.
+
+### Binding a per-request client
+
+A server reads for many users at once, so a user's token must travel on a client instance, never on the class:
+
+```python
+from steer_core.Data import DataManager, use_client
+
+client = DataManager(jwt_token=token)          # the token stays on this instance
+cell = Cell.from_database("My design", client=client)
+
+# or bind it for everything the request does, engine code included:
+with use_client(client):
+    cell = Cell.from_database("My design")
+```
+
+`use_client` binds the client in a `ContextVar`: bindings nest, are restored on exit (also on errors), and are private to the current thread or asyncio task. In production `from_database` reads with the `client` argument, else the bound client (`current_client()`), else a new anonymous `DataManager()`. In development the client is ignored.
+
+**In FastAPI, bind inside the endpoint, or in an `async def` dependency that yields inside the `with use_client(...)` block** (a sync endpoint sees it too, because the threadpool copies the context):
+
+```python
+async def data_client(identity=Depends(current_identity)):  # the app's own
+    with use_client(DataManager(jwt_token=identity.token)):
+        yield
+```
+
+Never bind in a sync `yield` dependency: FastAPI runs its setup and teardown in worker threads, each with its own copy of the context, so the endpoint silently reads unbound (anonymously) and the teardown raises `ValueError: <Token ...> was created in a different Context`. A binding does not follow work handed to `ThreadPoolExecutor.submit` or `loop.run_in_executor`, which don't copy the context: bind inside that job, or use `asyncio.to_thread` or `contextvars.copy_context().run`.
+
+`DataManager.set_token(token)` still sets a process-wide default that every instance created without a token sends. It is kept for single-user scripts; never use it for a user's token.
+
+### Revisions
+
+`GET /revisions` (anonymous) answers a short hash per visible item and per table of the reference data:
+
+```json
+{"opencell": {"cathode_materials": {"revision": "<16 hex>", "items": {"NMC811": "<16 hex>"}}},
+ "openbess": {"containers": {"revision": "...", "items": {}}}}
+```
+
+An item's revision changes whenever any of its stored attributes changes; a table's revision changes whenever any of its items does, or one is added or removed. `RevisionTracker` caches that answer so caches can key on it, and every worker notices a production change within `ttl`:
+
+```python
+from steer_core.Data import RevisionTracker
+
+revisions = RevisionTracker(ttl=60.0, retry_after=30.0, timeout=5.0)  # one per process
+
+revisions.table("cathode_materials")            # "3f9a…", or None when unknown
+revisions.item("cathode_materials", "NMC811")   # one item's revision
+revisions.snapshot()                            # a copy of the production domains' revisions
+revisions.invalidate()                          # fetch again on the next lookup
+```
+
+- It fetches lazily, on the first lookup after the snapshot is `ttl` seconds old, and runs one fetch at a time: lookups made meanwhile answer from the last snapshot.
+- **Lookups can block.** The lookup that starts a fetch waits for it: about `timeout` seconds (default 5) per address tried against a hung API, once per `ttl`, and once per `retry_after` while the API keeps failing. Call the lookups from a worker thread (FastAPI sync endpoints run in the threadpool), never on the event loop.
+- It never raises. After a failed fetch the last snapshot keeps answering (`None` before the first success), nothing is fetched for `retry_after` seconds, and one warning is logged per streak of failures, without URL query strings.
+- `invalidate()` after this process's own write has a caveat: the data API memoizes `/revisions` for about 5 seconds, so the refetch can still get the answer from before the write, and the tracker then keeps it for `ttl`. After a write, also drop the cache entries it affects directly, or call `invalidate()` again once those seconds have passed.
+- In development (`is_development(domain)`) it makes no network call: every table and item answers `"dev:<package>@<version>"` for the domain's data package (e.g. `"dev:steer_opencell_data@0.1.17"`), or `"dev"` when it is not installed.
+- The default client is an anonymous `DataManager()`; pass `client_factory=` to use another (its `revisions()` takes `timeout=`). `/revisions` is always fetched without a token, and `DataManager.revisions(timeout=5.0)` has its own timeout rather than `API_TIMEOUT`.
 
 ---
 
