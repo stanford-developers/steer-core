@@ -3,6 +3,8 @@
 
 import functools
 import importlib
+import logging
+import os
 import msgpack
 import msgpack_numpy as m
 import lz4.frame
@@ -284,6 +286,74 @@ def _get_enum_class(class_path: str) -> type:
             "Enum subclass."
         )
     return obj
+
+
+logger = logging.getLogger(__name__)
+
+# from_database's hint when steer-opencell-data is missing (unchanged since 0.2.x).
+_OPENCELL_DATA_HINT = (
+    "Development mode (OPENCELL_ENV=development, the default) "
+    "requires the 'steer-opencell-data' package, which provides "
+    "the local SQLite database. It is not on PyPI; install it "
+    "with Git LFS available: 'pip install "
+    "git+https://github.com/stanford-developers/steer-opencell-data.git', "
+    "or set OPENCELL_ENV=production and API_URL to use the REST API."
+)
+
+
+def _local_data_hint(module_path: str, backend: Any) -> str:
+    """The ImportError message when a development read's SQLite module is missing."""
+    from steer_core.Data.registry import OPENCELL_SQLITE_MODULE, _mode_variable
+
+    if module_path == OPENCELL_SQLITE_MODULE or backend is None:
+        return _OPENCELL_DATA_HINT
+    variable = _mode_variable(backend.domain)
+    default = (
+        ", the default"
+        if variable == "OPENCELL_ENV" and "OPENCELL_ENV" not in os.environ
+        else ""
+    )
+    package = module_path.split(".", 1)[0]
+    return (
+        f"Development mode ({variable}=development{default}) requires the "
+        f"'{package.replace('_', '-')}' package ('{module_path}'), which provides "
+        f"the local SQLite database of the {backend.domain!r} tables. Install it, "
+        f"or set {variable}=production and API_URL to use the REST API."
+    )
+
+
+def _open_local_manager(module_path: str, backend: Any) -> Any:
+    """A new instance of the ``DataManager`` class of the module ``module_path``."""
+    try:
+        module = importlib.import_module(module_path)
+    except ImportError as exc:
+        raise ImportError(_local_data_hint(module_path, backend)) from exc
+    manager_class = getattr(module, "DataManager", None)
+    if manager_class is None:
+        raise ImportError(
+            f"'{module_path}' has no DataManager class to read the local SQLite "
+            "database with."
+        )
+    return manager_class()
+
+
+def _close_local_manager(manager: Any) -> None:
+    """Close a local ``DataManager`` in the thread that opened it, if it can close."""
+    close = getattr(manager, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception:
+        logger.warning("Closing %s failed", type(manager).__name__, exc_info=True)
+        return
+    # steer-opencell-data's close() commits first, so a second call raises on the
+    # closed connection, and its __del__ calls close() again: drop the connection.
+    if hasattr(manager, "_connection"):
+        try:
+            manager._connection = None
+        except AttributeError:  # a read-only property
+            pass
 
 
 class SerializerMixin:
@@ -686,26 +756,38 @@ class SerializerMixin:
         return obj
         
     @classmethod
-    def from_database(cls: type[T], name: str, table_name: str = None) -> T:
+    def from_database(
+        cls: type[T], name: str, table_name: str = None, *, client: Any = None
+    ) -> T:
         """
         Pull object from the database by name.
 
         Subclasses must define a '_table_name' class variable (str or list of str)
-        unless table_name is explicitly provided.
+        unless table_name is explicitly provided. The tables are tried in order.
 
-        The backend is selected by the ``OPENCELL_ENV`` environment variable:
+        Each table's backend comes from the data-backend registry
+        (``steer_core.Data.register_data_backend``), and its mode from
+        ``steer_core.Data.is_development``: the domain's own environment
+        variable when it has one that is set, ``OPENCELL_ENV`` otherwise. A
+        table nobody registered is read as OpenCell's.
 
-        - ``development`` (default) — uses the local SQLite database via
-          ``steer_opencell_data.DataManager``. No network calls, works offline.
-          Requires ``steer-opencell-data`` to be installed with ``database.db``.
-        - ``production`` — uses the REST API via
-          ``steer_core.Data.DataManager``. Requires the ``API_URL`` env var
-          pointing to the deployed Lambda endpoint.
+        - ``development`` (default) — the local SQLite database through the
+          ``DataManager`` of the domain's ``sqlite_module``
+          (``steer_opencell_data.DataManager`` for OpenCell). No network calls,
+          works offline. Requires that data package installed with its
+          ``database.db``. The name is never SQL: ``where`` backends bind it as
+          a parameter, ``condition`` backends double its single quotes.
+        - ``production`` — the REST API, with ``client`` if given, else the
+          client bound by ``steer_core.Data.use_client``, else a new anonymous
+          ``steer_core.Data.DataManager`` (which needs the ``API_URL`` env var
+          and sends the legacy class-level token, if one was set).
 
         Args:
             name: Name of the object to retrieve.
             table_name: Specific table to search. If provided, '_table_name' is not required.
                 If None, uses class's _table_name.
+            client: The REST client for production reads, e.g. a per-request
+                ``DataManager(jwt_token=token)``. Ignored in development.
 
         Returns:
             Instance of the class.
@@ -713,27 +795,8 @@ class SerializerMixin:
         Raises:
             NotImplementedError: If the subclass doesn't define '_table_name' and table_name is not provided.
             ValueError: If the object name is not found in any of the tables.
+            ImportError: In development, if the data package is not installed.
         """
-        from steer_core.Data import is_development
-        _dev_mode = is_development()
-        if _dev_mode:
-            try:
-                from steer_opencell_data.DataManager import DataManager
-            except ImportError as exc:
-                raise ImportError(
-                    "Development mode (OPENCELL_ENV=development, the default) "
-                    "requires the 'steer-opencell-data' package, which provides "
-                    "the local SQLite database. It is not on PyPI; install it "
-                    "with Git LFS available: 'pip install "
-                    "git+https://github.com/stanford-developers/steer-opencell-data.git', "
-                    "or set OPENCELL_ENV=production and API_URL to use the REST API."
-                ) from exc
-        else:
-            from steer_core.Data.DataManager import DataManager
-            from steer_core.Data.DataManager import NotFoundError
-
-        database = DataManager()
-        
         # Get list of tables to search
         if table_name:
             tables_to_search = [table_name]
@@ -743,38 +806,86 @@ class SerializerMixin:
                     f"{cls.__name__} must define a '_table_name' class variable "
                     "or provide 'table_name' argument"
                 )
-            
+
             if isinstance(cls._table_name, (list, tuple)):
                 tables_to_search = cls._table_name
             else:
                 tables_to_search = [cls._table_name]
-        
-        # In production mode, attempt get_data directly (single HTTP call)
-        # instead of listing all names first.  In development mode (SQLite)
-        # we keep the list-then-fetch approach since it has no network cost.
-        for table in tables_to_search:
-            if _dev_mode:
-                available = database.get_unique_values(table, "name")
-                if name not in available:
-                    continue
-                data = database.get_data(table, condition=f"name = '{name}'")
-            else:
-                try:
-                    data = database.get_data(table, condition=f"name = '{name}'")
-                except NotFoundError:
-                    continue
 
-            serialized_bytes = data["object"].iloc[0]
-            return cls.deserialize(serialized_bytes)
-        
-        # Not found — build a helpful error message
-        all_available = []
-        for table in tables_to_search:
-            all_available.extend(database.get_unique_values(table, "name"))
-        
-        raise ValueError(
-            f"'{name}' not found in tables {tables_to_search}. "
-            f"Available: {all_available}"
-        )
+        from steer_core.Data import current_client, is_development
+        from steer_core.Data.DataManager import NotFoundError
+        from steer_core.Data.registry import OPENCELL_SQLITE_MODULE, backend_for_table
+
+        sources: dict = {}  # one manager per call for each source used
+        opened: list = []  # the local managers, closed on the way out
+
+        def source(table: str) -> tuple:
+            """``(manager, lookup)`` for ``table``; ``lookup`` is None for REST."""
+            backend = backend_for_table(table)
+            # Only a domain with its own variable asks about its domain; every
+            # other table reads OPENCELL_ENV through the same call as before.
+            if backend is not None and backend.env_var:
+                development = is_development(backend.domain)
+            else:
+                development = is_development()
+
+            if not development:
+                if ("rest",) not in sources:
+                    rest = client if client is not None else current_client()
+                    if rest is None:
+                        from steer_core.Data.DataManager import DataManager
+
+                        rest = DataManager()
+                    sources[("rest",)] = rest
+                return sources[("rest",)], None
+
+            module_path = (
+                backend.sqlite_module if backend is not None else OPENCELL_SQLITE_MODULE
+            )
+            if ("sqlite", module_path) not in sources:
+                manager = _open_local_manager(module_path, backend)
+                opened.append(manager)
+                sources[("sqlite", module_path)] = manager
+            lookup = backend.sqlite_lookup if backend is not None else "condition"
+            return sources[("sqlite", module_path)], lookup
+
+        try:
+            # In production one GET per table finds the item (404 = not there).
+            # A local "condition" read lists the names first, as it always has.
+            for table in tables_to_search:
+                database, lookup = source(table)
+                if lookup is None:
+                    try:
+                        item = database.get_item(table, name)
+                    except NotFoundError:
+                        continue
+                    serialized_bytes = item["object"]
+                elif lookup == "where":
+                    data = database.get_data(table, where={"name": name})
+                    if data is None or data.empty:
+                        continue
+                    serialized_bytes = data["object"].iloc[0]
+                else:
+                    available = database.get_unique_values(table, "name")
+                    if name not in available:
+                        continue
+                    quoted = str(name).replace("'", "''")
+                    data = database.get_data(table, condition=f"name = '{quoted}'")
+                    serialized_bytes = data["object"].iloc[0]
+                return cls.deserialize(serialized_bytes)
+
+            # Not found — build a helpful error message
+            all_available = []
+            for table in tables_to_search:
+                database, _ = source(table)
+                all_available.extend(database.get_unique_values(table, "name"))
+
+            raise ValueError(
+                f"'{name}' not found in tables {tables_to_search}. "
+                f"Available: {all_available}"
+            )
+        finally:
+            for manager in opened:
+                _close_local_manager(manager)
 
 

@@ -5,6 +5,75 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.28] - 2026-12-20
+
+Data layer v2: a data-backend registry per domain, a REST client whose token
+lives on the instance, and revisions (change markers for cached reference data).
+Backward compatible: every 0.2.x caller keeps working.
+
+### Added
+- **Data-backend registry** (`steer_core.Data.registry`, exported from
+  `steer_core.Data`). `register_data_backend(domain, *, tables, sqlite_module,
+  sqlite_lookup="where", routes=None, env_var=None)` registers a domain such as
+  `openbess` or `core-data`: its tables, their REST routes (default
+  `/{domain}/{table}`), the module whose `DataManager` reads its local SQLite
+  database, and the environment variable that selects its mode. Registering is
+  idempotent per domain, leaves other domains alone, and refuses a table that
+  another domain owns. Also `DataBackend` (frozen), `backend_for_table`,
+  `backend_for_domain`, `registered_domains` and `unregister_data_backend` (for
+  tests). Thread-safe.
+- `is_development(domain=None)`. A domain whose backend names an `env_var` that
+  is set uses that variable; everything else reads `OPENCELL_ENV`, exactly as
+  before. `is_development()` with no argument is unchanged.
+- `DataManager.get_item(table, name)`: one item by name, as its fields plus
+  `object` (the bytes). The name is encoded, never parsed, so names with quotes
+  work. Raises `NotFoundError` on a 404.
+- `DataManager.revisions()`: anonymous `GET /revisions` (no `Authorization`
+  header even when the client has a token), returning
+  `{domain: {table: {"revision": ..., "items": {name: ...}}}}`.
+- `use_client(client)` (a context manager) and `current_client()`: a
+  per-request client seam on a `ContextVar`. `from_database` reads with the bound
+  client in production.
+- `RevisionTracker(*, client_factory=None, ttl=60.0, retry_after=30.0,
+  clock=time.monotonic)` with `table()`, `item()`, `snapshot()` and
+  `invalidate()`. It fetches lazily once the snapshot is `ttl` old, runs one
+  fetch at a time (other callers answer from the last snapshot), never raises,
+  keeps the last snapshot and waits `retry_after` after a failure (one warning
+  per failure streak, query strings removed), and in development answers
+  `"dev:<package>@<version>"` without any network call.
+- `SerializerMixin.from_database(name, table_name=None, *, client=None)`.
+- The error classes (`DataManagerError`, `APIError`, `AuthenticationError`,
+  `ForbiddenError`, `NotFoundError`, `ConflictError`) are re-exported from
+  `steer_core.Data`.
+
+### Changed
+- **`DataManager(jwt_token=...)` keeps the token on the instance.** It used to
+  write `DataManager._token`, the class attribute, so every later `DataManager`
+  in the process, in every thread, sent the last caller's token. A
+  `DataManager()` created without a token still sends a token set with
+  `set_token()`, now documented as a legacy process-wide default that is not
+  for per-user use.
+- `DataManager.register_tables(...)` (same signature) registers the `opencell`
+  domain: material tables route to `/materials`, cell tables to `/cells`,
+  development reads go to `steer_opencell_data.DataManager`. It no longer
+  replaces whatever another domain registered, and calling it again with the
+  same arguments changes nothing. The class-level table sets are still
+  assigned.
+- `_classify_table` answers the table's route from the registry, so
+  `get_data` and `get_unique_values` read another domain's table under
+  `/{domain}/{table}`. An unknown table raises the same `ValueError`.
+  `get_data(table, condition=...)` on such a table returns every stored field.
+- `get_table_names()` also lists the tables of every registered domain.
+- `from_database` resolves each table's backend. In development it reads the
+  domain's own SQLite module: `where` backends bind the name as a parameter, and
+  OpenCell's `condition` lookup doubles single quotes (a name with a quote used
+  to break the SQL). It closes the local manager it opened, in the thread that
+  opened it. In production it reads with `get_item`, one GET per table. A table
+  nobody registered behaves as before, and the not-found `ValueError` text is
+  unchanged.
+- The `AuthenticationError` for a missing token now says to create the client
+  with `DataManager(jwt_token=token)` instead of calling `set_token`.
+
 ## [0.2.27] - 2026-11-18
 
 ### Fixed

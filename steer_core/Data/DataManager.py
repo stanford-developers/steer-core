@@ -12,6 +12,14 @@ import urllib.parse
 import pandas as pd
 import requests
 
+from .registry import (
+    OPENCELL_DOMAIN,
+    OPENCELL_SQLITE_MODULE,
+    _registered_tables,
+    backend_for_table,
+    register_data_backend,
+)
+
 logger = logging.getLogger("steer_core.DataManager")
 logger.setLevel(logging.DEBUG)
 if not logger.handlers:
@@ -37,19 +45,32 @@ class NotFoundError(DataManagerError):
 class ConflictError(DataManagerError):
     """409 — name already taken."""
 
-class DataManager:
-    """Generic REST client for the OpenCell API.
+# Response fields that describe the transfer, not the stored item.
+_TRANSPORT_FIELDS = frozenset({"download_url", "download_url_expires_in"})
 
-    Provides low-level ``get_data``, ``insert_data``, and ``remove_data``
-    operations.  Domain-specific convenience methods (material getters,
-    cell fork/publish) should live in a subclass (see
+class DataManager:
+    """Generic REST client for the STEER data API.
+
+    Provides low-level ``get_data``, ``get_item``, ``insert_data`` and
+    ``remove_data`` operations.  Domain-specific convenience methods (material
+    getters, cell fork/publish) should live in a subclass (see
     ``steer_opencell_design.Data.OpenCellDataManager``).
 
-    Table classification (materials vs cells endpoint routing) is driven
-    by :meth:`register_tables`.  Call it once at application startup to
-    map table names to resource types.
+    Routing comes from the data-backend registry
+    (:mod:`steer_core.Data.registry`): a table is read under
+    ``/{route}/{table}``, where the route is its domain's name unless the domain
+    gave the table its own.  :meth:`register_tables` registers the ``opencell``
+    domain, whose tables keep their ``/materials/…`` and ``/cells/…`` routes;
+    other domains register with :func:`steer_core.Data.register_data_backend`.
+
+    Tokens: ``DataManager(jwt_token=token)`` sends ``token`` from that instance
+    only, so per-user clients never share credentials.  :meth:`set_token` sets a
+    process-wide default that every instance created without a token sends; it
+    is kept for scripts and is not for per-user use.
     """
 
+    #: Legacy process-wide default token (see :meth:`set_token`). An instance
+    #: created with ``jwt_token`` shadows it with its own ``_token``.
     _token: str | None = None
     _material_tables: set[str] = set()
     _cell_tables: set[str] = set()
@@ -64,10 +85,18 @@ class DataManager:
         material_meta_cols: list[str] | None = None,
         cell_meta_cols: list[str] | None = None,
     ) -> None:
-        """Register domain-specific table names and metadata columns.
+        """Register OpenCell's table names and metadata columns.
 
-        Must be called before any ``get_data`` / ``insert_data`` calls
-        so that url routing (``/materials/…`` vs ``/cells/…``) works.
+        Registers (or re-registers) the ``opencell`` data backend: material
+        tables route to ``/materials/{table}``, cell tables to
+        ``/cells/{table}``, and development reads go to
+        ``steer_opencell_data.DataManager`` (``condition=`` lookups).  Other
+        registered domains are left as they are.  Calling it again with the
+        same arguments is cheap and changes nothing, so it is safe to call on
+        every import or constructor.
+
+        The class-level sets ``_material_tables`` / ``_cell_tables`` (and the
+        metadata column lists) are still assigned, as before 0.2.28.
 
         Parameters
         ----------
@@ -79,7 +108,22 @@ class DataManager:
             Columns returned for material listings.
         cell_meta_cols : list[str], optional
             Columns returned for cell listings.
+
+        Raises
+        ------
+        ValueError
+            A table is already registered to another domain.
         """
+        routes = {table: "cells" for table in cell_tables}
+        # A table in both sets is a material table, as _classify_table always had it.
+        routes.update({table: "materials" for table in material_tables})
+        register_data_backend(
+            OPENCELL_DOMAIN,
+            tables=routes.keys(),
+            routes=routes,
+            sqlite_module=OPENCELL_SQLITE_MODULE,
+            sqlite_lookup="condition",
+        )
         cls._material_tables = material_tables
         cls._cell_tables = cell_tables
         if material_meta_cols is not None:
@@ -88,6 +132,20 @@ class DataManager:
             cls._cell_meta_cols = cell_meta_cols
 
     def __init__(self, jwt_token: str | None = None):
+        """Create a client for the API at the ``API_URL`` environment variable.
+
+        Parameters
+        ----------
+        jwt_token : str, optional
+            The caller's JWT, sent from this instance only (never stored on the
+            class).  Without it, the instance sends the legacy process-wide
+            token from :meth:`set_token`, if any, and is anonymous otherwise.
+
+        Raises
+        ------
+        DataManagerError
+            ``API_URL`` is not set.
+        """
         self._api_url = os.environ.get("API_URL")
         if not self._api_url:
             raise DataManagerError(
@@ -99,7 +157,7 @@ class DataManager:
         self._timeout = int(os.environ.get("API_TIMEOUT", "30"))
         self._session = requests.Session()
         if jwt_token:
-            DataManager._token = jwt_token
+            self._token = jwt_token
 
     # -- Context manager (no-op) -------------------------------------------
 
@@ -116,7 +174,14 @@ class DataManager:
 
     @classmethod
     def set_token(cls, token: str | None) -> None:
-        """Set the JWT token used for authenticated API requests."""
+        """Set the legacy process-wide default JWT (``None`` clears it).
+
+        Every instance created without ``jwt_token`` sends this token, in every
+        thread, so it is only for single-user scripts.  A server must never use
+        it for a user's token: create a client per request with
+        ``DataManager(jwt_token=token)`` and bind it with
+        :func:`steer_core.Data.use_client` instead.
+        """
         cls._token = token
 
     # -- Internal helpers --------------------------------------------------
@@ -128,13 +193,23 @@ class DataManager:
         elif auth_required:
             raise AuthenticationError(
                 "JWT token required for this operation. "
-                "Call DataManager.set_token(token) first."
+                "Create the client with DataManager(jwt_token=token)."
             )
         return headers
 
     @classmethod
     def _classify_table(cls, table_name: str) -> str:
-        """Return ``'materials'`` or ``'cells'`` based on *table_name*."""
+        """Return the URL prefix that serves *table_name*.
+
+        The prefix comes from the data-backend registry: ``'materials'`` or
+        ``'cells'`` for OpenCell's tables, the domain's name (e.g.
+        ``'openbess'``) for another domain's tables, unless that domain gave
+        the table a route of its own.
+        """
+        backend = backend_for_table(table_name)
+        if backend is not None:
+            return backend.routes[table_name]
+        # Class-level sets assigned directly rather than through register_tables().
         if table_name in cls._material_tables:
             return "materials"
         if table_name in cls._cell_tables:
@@ -157,12 +232,16 @@ class DataManager:
 
     def _request(self, method: str, path: str, auth_required: bool = False, **kwargs):
         """Make an HTTP request and return parsed JSON (or *None* for 204)."""
+        return self._send(method, path, self._headers(auth_required), **kwargs)
+
+    def _send(self, method: str, path: str, headers: dict, **kwargs):
+        """Send a request with exactly *headers*; errors map as in :meth:`_request`."""
         url = f"{self._api_url}{path}"
         t0 = time.perf_counter()
         resp = self._session.request(
             method,
             url,
-            headers=self._headers(auth_required),
+            headers=headers,
             timeout=self._timeout,
             **kwargs,
         )
@@ -223,12 +302,18 @@ class DataManager:
     ) -> pd.DataFrame:
         """Retrieve data from the API.
 
-        When *condition* is provided (the ``from_database()`` path), fetches a
-        single item **including** the serialized object blob.  The ``object``
-        column contains raw ``bytes`` — identical to what SQLite returned.
+        When *condition* is provided (``"name = 'X'"``), fetches a single item
+        **including** the serialized object blob.  The ``object`` column
+        contains raw ``bytes`` — identical to what SQLite returned.  The
+        condition cannot express a name that contains a quote; use
+        :meth:`get_item` for one item by name.
 
         When called **without** a condition, returns metadata-only rows (no
         ``object`` column).
+
+        The table is read under ``/{route}/{table}`` (see
+        :meth:`_classify_table`), so a registered domain's table is read under
+        ``/{domain}/{table}``.
         """
         resource_type = self._classify_table(table_name)
         auth = resource_type == "cells"
@@ -278,20 +363,7 @@ class DataManager:
                 f"Condition must include 'name': {condition}"
             )
 
-        encoded_name = self._encode(name)
-        data = self._request(
-            "GET",
-            f"/{resource_type}/{table_name}/{encoded_name}",
-            auth_required=False,
-        )
-
-        # Download the object blob via presigned URL
-        download_url = data.get("download_url")
-        if not download_url:
-            raise APIError(
-                f"No download_url in response for {table_name}/{name}"
-            )
-        blob = self._download_blob(download_url)
+        data, blob = self._fetch_item(resource_type, table_name, name)
 
         # Build a single-row DataFrame matching the SQLite schema
         row: dict = {"name": data["name"], "object": blob}
@@ -300,12 +372,17 @@ class DataManager:
             row["date"] = data.get("date")
             row["version"] = data.get("version")
             row["reference"] = data.get("reference")
-        else:
+        elif resource_type == "cells":
             row["form_factor"] = data.get("form_factor")
             row["internal_construction"] = data.get("internal_construction")
             row["date_created"] = data.get("date_created")
             row["version"] = data.get("version")
             row["chemistry"] = data.get("chemistry")
+        else:
+            # Another domain's table: every stored field the API returns.
+            for key, value in data.items():
+                if key not in row and key not in _TRANSPORT_FIELDS:
+                    row[key] = value
 
         df = pd.DataFrame([row])
 
@@ -317,6 +394,88 @@ class DataManager:
             df = df[available]
 
         return df
+
+    def _fetch_item(
+        self, resource_type: str, table_name: str, name: str
+    ) -> tuple[dict, bytes]:
+        """GET one item under *resource_type*, then its blob from ``download_url``."""
+        data = self._request(
+            "GET",
+            f"/{resource_type}/{table_name}/{self._encode(name)}",
+            auth_required=False,
+        )
+
+        # Download the object blob via presigned URL
+        download_url = (data or {}).get("download_url")
+        if not download_url:
+            raise APIError(
+                f"No download_url in response for {table_name}/{name}"
+            )
+        return data, self._download_blob(download_url)
+
+    def get_item(self, table_name: str, name: str) -> dict:
+        """Fetch one item by name, with its serialized object.
+
+        GETs ``/{route}/{table_name}/{name}`` (the name is encoded, never parsed,
+        so it may hold quotes or any other character), then downloads the blob
+        from the presigned ``download_url`` in the answer.  The instance's token
+        is sent when it has one, so a per-user client can read that user's
+        items.
+
+        Parameters
+        ----------
+        table_name : str
+            A registered table.
+        name : str
+            The item's name.
+
+        Returns
+        -------
+        dict
+            The item's fields as the API returns them (e.g. ``name``,
+            ``version``, ``revision``) plus ``object``: the serialized bytes.
+            The transfer fields ``download_url`` and
+            ``download_url_expires_in`` are left out.
+
+        Raises
+        ------
+        NotFoundError
+            The API answers 404: no such item, or not visible to this caller.
+        ValueError
+            *table_name* is not registered.
+        APIError
+            The answer has no ``download_url``, or another API failure.
+        """
+        resource_type = self._classify_table(table_name)
+        data, blob = self._fetch_item(resource_type, table_name, name)
+        item = {k: v for k, v in data.items() if k not in _TRANSPORT_FIELDS}
+        item["object"] = blob
+        return item
+
+    def revisions(self) -> dict:
+        """Fetch the change markers of the reference data (``GET /revisions``).
+
+        The request is always anonymous: no ``Authorization`` header is sent,
+        even when this instance (or the class) has a token.
+
+        Returns
+        -------
+        dict
+            ``{domain: {table: {"revision": str, "items": {name: str}}}}``.
+            An item's revision changes whenever any of its stored attributes
+            changes; a table's revision changes whenever any of its visible
+            items does (or one is added or removed).
+
+        Raises
+        ------
+        APIError
+            The answer holds no ``revisions`` mapping, or another API failure.
+        """
+        data = self._send("GET", "/revisions", {})
+        revisions = data.get("revisions") if isinstance(data, dict) else None
+        if not isinstance(revisions, dict):
+            raise APIError("GET /revisions did not answer a 'revisions' mapping")
+        return revisions
 
     def get_unique_values(self, table_name: str, column_name: str) -> list:
         """Return unique values for *column_name* from the listing endpoint."""
@@ -333,7 +492,10 @@ class DataManager:
         return result
 
     def get_table_names(self) -> list[str]:
-        return sorted(self._material_tables | self._cell_tables)
+        """Every table this client can read: OpenCell's and each registered domain's."""
+        return sorted(
+            set(self._material_tables) | set(self._cell_tables) | _registered_tables()
+        )
 
     # -- Write operations --------------------------------------------------
 
